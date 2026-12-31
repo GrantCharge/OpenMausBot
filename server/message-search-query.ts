@@ -90,6 +90,18 @@ function splitsCharacter(text: string, at: number): boolean {
   return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
 }
 
+function hasLoneSurrogate(text: string): boolean {
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) index++;
+      else return true;
+    } else if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
 export function searchMessagesInDatabase(database: DatabaseSync, query: string, limit = 40, threadId?: string): SearchHit[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
@@ -103,7 +115,7 @@ export function searchMessagesInDatabase(database: DatabaseSync, query: string, 
   const wide = () => {
     // A trigram lookup finds the few rows holding a long-enough needle without reading every message body. Substring
     // matches shorter than three code points, or around a NUL, still take the exact scan.
-    const fts = [...needle].length >= 3 && !needle.includes("\0");
+    const fts = [...needle].length >= 3 && !needle.includes("\0") && !hasLoneSurrogate(needle);
     if (fts) {
       try {
         const ftsRows = database.prepare(

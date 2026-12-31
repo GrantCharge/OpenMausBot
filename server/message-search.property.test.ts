@@ -91,6 +91,14 @@ describe("message search properties and historical fixes", () => {
     expect(searchMessages("straße")).toEqual([]);
   });
 
+  it("falls back to the exact scan for a query with a lone UTF-16 surrogate", () => {
+    insertMessage("t", { id: "tool", at: 1, role: "bot", kind: "activity", tool: { name: "xa\ud842e中", ok: true } });
+    insertMessage("t", { id: "plain", at: 2, role: "user", kind: "text", text: "plain string" });
+    expect(searchMessages("a\ud842e")).toEqual([]);
+    expect(searchMessages("中").map((hit) => hit.messageId)).toEqual(["tool"]);
+    expect(searchMessages("plain").map((hit) => hit.messageId)).toEqual(["plain"]);
+  });
+
   it("migrates an old messages table and still finds rows written outside the normal writer", () => {
     closeMessageDb();
     rmSync(DATA_DIR, { recursive: true, force: true });

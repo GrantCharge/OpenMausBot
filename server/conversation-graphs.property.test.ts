@@ -32,9 +32,9 @@ function* graphs(max: number) {
   }
 }
 
-it("terminates and agrees on every parent graph through four rows, including cycles, missing and late parents", () => {
+it("terminates and agrees on every parent graph through five rows, including cycles, missing and late parents", () => {
   let cases = 0;
-  for (const rows of graphs(4)) {
+  for (const rows of graphs(5)) {
     for (const leaf of [...ids(rows), "missing"]) {
       const up = reference(rows, leaf);
       const expected = [...up].reverse();
@@ -58,7 +58,7 @@ it("terminates and agrees on every parent graph through four rows, including cyc
       cases++;
     }
   }
-  assert.equal(cases, 3 * 2 + 16 * 3 + 125 * 4 + 1296 * 5);
+  assert.equal(cases, 3 * 2 + 16 * 3 + 125 * 4 + 1296 * 5 + 16807 * 6);
 });
 
 it("stored ancestry agrees with a full read after a mix of legacy, explicit, missing and out-of-order links", () => {

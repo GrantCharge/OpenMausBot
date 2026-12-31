@@ -12,6 +12,62 @@ export interface SearchHit {
   from?: string;
 }
 
+const SEARCHABLE = "kind IN ('text', 'activity')";
+export const SEARCH_INDEX_SQL = `CREATE INDEX IF NOT EXISTS messages_search_at ON messages(at DESC) WHERE ${SEARCHABLE};`;
+export const SEARCH_MISSING_INDEX_SQL = `CREATE INDEX IF NOT EXISTS messages_search_missing ON messages(at DESC) WHERE search_haystack IS NULL AND ${SEARCHABLE};`;
+
+/** The exact lowercase text message search compares against: a message's text, or an activity's tool name. */
+export function searchHaystackFor(kind: string | null | undefined, text: string | null | undefined, toolName: string | null | undefined): string | null {
+  if (kind === "text") return (text ?? "").toLowerCase();
+  if (kind === "activity") return (toolName ?? "").toLowerCase();
+  return null;
+}
+
+/** Keeps the trigram index beside messages in step, and fills it once for an existing database. */
+export function ensureMessageSearchIndex(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "search_haystack")) db.exec("ALTER TABLE messages ADD COLUMN search_haystack TEXT");
+  db.exec(`CREATE TABLE IF NOT EXISTS message_search_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+  const version = (db.prepare("SELECT value FROM message_search_meta WHERE key = 'messages_search_haystack'").get() as { value: string } | undefined)?.value;
+  const hasIndex = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_search_fts'").get());
+  const hasTrigger = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_search_ai'").get());
+  if (version !== "1" || !hasIndex || !hasTrigger) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec("DROP TRIGGER IF EXISTS messages_search_ai; DROP TRIGGER IF EXISTS messages_search_ad; DROP TRIGGER IF EXISTS messages_search_au; DROP TABLE IF EXISTS messages_search_fts;");
+      const update = db.prepare("UPDATE messages SET search_haystack = ? WHERE rowid = ?");
+      for (const row of db.prepare("SELECT rowid, kind, text, json_extract(json, '$.tool.name') AS tool_name FROM messages WHERE search_haystack IS NULL AND kind IN ('text', 'activity')").iterate()) {
+        update.run(searchHaystackFor(row.kind as string, row.text as string | null, row.tool_name as string | null), row.rowid as number);
+      }
+      db.exec(`
+        CREATE VIRTUAL TABLE messages_search_fts USING fts5(
+          search_haystack, content='messages', content_rowid='rowid', tokenize='trigram'
+        );
+        CREATE TRIGGER messages_search_ai AFTER INSERT ON messages WHEN new.search_haystack IS NOT NULL BEGIN
+          INSERT INTO messages_search_fts(rowid, search_haystack) VALUES (new.rowid, new.search_haystack);
+        END;
+        CREATE TRIGGER messages_search_ad AFTER DELETE ON messages WHEN old.search_haystack IS NOT NULL BEGIN
+          INSERT INTO messages_search_fts(messages_search_fts, rowid, search_haystack) VALUES ('delete', old.rowid, old.search_haystack);
+        END;
+        CREATE TRIGGER messages_search_au AFTER UPDATE ON messages WHEN old.search_haystack IS NOT new.search_haystack BEGIN
+          INSERT INTO messages_search_fts(messages_search_fts, rowid, search_haystack)
+            SELECT 'delete', old.rowid, old.search_haystack WHERE old.search_haystack IS NOT NULL;
+          INSERT INTO messages_search_fts(rowid, search_haystack)
+            SELECT new.rowid, new.search_haystack WHERE new.search_haystack IS NOT NULL;
+        END;
+        INSERT INTO messages_search_fts(messages_search_fts) VALUES ('rebuild');
+        INSERT INTO message_search_meta(key, value) VALUES ('messages_search_haystack', '1')
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+      `);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  db.exec(SEARCH_MISSING_INDEX_SQL);
+}
+
 function matchSpan(text: string, needle: string): { start: number; length: number } | null {
   const folded = text.toLowerCase();
   const hit = folded.indexOf(needle);
@@ -40,16 +96,45 @@ export function searchMessagesInDatabase(database: DatabaseSync, query: string, 
   // SQLite's built-in lower() folds ASCII only; match the query and snippet's Unicode lowercase rules.
   database.function("omb_search_match", { deterministic: true }, (value) =>
     Number(typeof value === "string" && value.toLowerCase().includes(needle)));
-  const scope = threadId ? "thread_id = ? AND " : "";
-  const statement = database.prepare(
-    "SELECT thread_id, id, at, role, kind, text, json_extract(json, '$.tool.name') AS tool_name, json_extract(json, '$.from.name') AS from_name FROM messages " +
-      `WHERE ${scope}((kind = 'text' AND text IS NOT NULL AND omb_search_match(text)) ` +
-      "   OR (kind = 'activity' AND tool_name IS NOT NULL AND omb_search_match(tool_name))) " +
-      "ORDER BY at DESC LIMIT ?",
-  );
-  const rows = (threadId
-    ? statement.all(threadId, limit)
-    : statement.all(limit)) as Array<{
+  const select = "SELECT thread_id, id, at, role, kind, text, json_extract(json, '$.tool.name') AS tool_name, json_extract(json, '$.from.name') AS from_name FROM messages";
+  const matches = "omb_search_match(CASE kind WHEN 'text' THEN text WHEN 'activity' THEN json_extract(json, '$.tool.name') END)";
+  const order = "ORDER BY at DESC, rowid ASC LIMIT ?";
+  const scan = () => database.prepare(`${select} NOT INDEXED WHERE ${SEARCHABLE} AND ${matches} ${order}`).all(limit);
+  const wide = () => {
+    // A trigram lookup finds the few rows holding a long-enough needle without reading every message body. Substring
+    // matches shorter than three code points, or around a NUL, still take the exact scan.
+    const fts = [...needle].length >= 3 && !needle.includes("\0");
+    if (fts) {
+      try {
+        const ftsRows = database.prepare(
+          `SELECT m.thread_id, m.id, m.at, m.role, m.kind, m.text, json_extract(m.json, '$.tool.name') AS tool_name, ` +
+          `json_extract(m.json, '$.from.name') AS from_name, m.rowid AS rid ` +
+          `FROM messages_search_fts JOIN messages m ON m.rowid = messages_search_fts.rowid ` +
+          `WHERE messages_search_fts MATCH ? AND m.kind IN ('text', 'activity') AND instr(m.search_haystack, ?) > 0 ` +
+          `ORDER BY m.at DESC, m.rowid ASC LIMIT ?`,
+        ).all(`"${needle.replaceAll('"', '""')}"`, needle, limit) as Array<{ at: number; rid: number }>;
+        const missing = database.prepare(
+          `SELECT thread_id, id, at, role, kind, text, json_extract(json, '$.tool.name') AS tool_name, ` +
+          `json_extract(json, '$.from.name') AS from_name, rowid AS rid ` +
+          `FROM messages WHERE search_haystack IS NULL AND ${SEARCHABLE} AND ${matches} ORDER BY at DESC, rowid ASC LIMIT ?`,
+        ).all(limit) as Array<{ at: number; rid: number }>;
+        if (missing.length === 0) return ftsRows;
+        const merged = [...ftsRows, ...missing].sort((a, b) => b.at - a.at || a.rid - b.rid);
+        return merged.slice(0, limit);
+      } catch {
+        // A database opened without the optional index (for example a read-only fixture) is still searched exactly.
+      }
+    }
+    return scan();
+  };
+  const search = () => {
+    if (threadId) return database.prepare(`${select} WHERE thread_id = ? AND ${matches} ORDER BY at DESC, rowid DESC LIMIT ?`).all(threadId, limit);
+    if (limit <= 0) return scan();
+    const cut = `SELECT at FROM messages WHERE ${SEARCHABLE} ORDER BY at DESC, rowid ASC LIMIT 1 OFFSET ?`;
+    const recent = database.prepare(`${select} WHERE ${SEARCHABLE} AND at > (${cut}) AND ${matches} ${order}`).all(limit * 8, limit);
+    return recent.length === limit ? recent : wide();
+  };
+  const rows = search() as Array<{
     thread_id: string;
     id: string;
     at: number;

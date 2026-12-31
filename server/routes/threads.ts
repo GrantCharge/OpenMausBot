@@ -52,7 +52,7 @@ export type MessagePage = { messages: Array<Message | Record<string, unknown>>; 
 
 export interface ThreadRouteDeps {
   store: Pick<Store,
-    | "activeLeaf" | "activePath" | "bot" | "botByThread" | "bots" | "groupByThread" | "groupTaskByThread" | "groups" | "messagesFor"
+    | "activeLeaf" | "activePath" | "branchEnd" | "bot" | "botByThread" | "bots" | "groupByThread" | "groupTaskByThread" | "groups" | "messagesFor"
     | "onChange" | "sections" | "tails" | "taskByThread" | "tasks">;
   coordinator: Pick<Coordinator, "job" | "node" | "stopHandoff">;
   workStopRefusal?: JobRouteDeps["workStopRefusal"];
@@ -658,12 +658,6 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
       if (threadId && ((!store.botByThread(threadId) && !store.groupByThread(threadId)) || !visible.thread(threadId))) {
         return json(res, 404, { error: "no such conversation" });
       }
-      const activePaths = new Map<string, Set<string>>();
-      const onActivePath = (threadId: string, messageId: string) => {
-        let ids = activePaths.get(threadId);
-        if (!ids) activePaths.set(threadId, (ids = new Set(store.activePath(threadId).map((m) => m.id))));
-        return ids.has(messageId);
-      };
       const found = await searchMessagesAsync(q, visible.everything ? limit : Math.min(limit * 10, 1_000), threadId);
       // A scan may outlive a revocation or audience edit: authorize again after the await.
       if (HOSTED_WORKSPACE && auth.kind === "session") {
@@ -679,6 +673,7 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
         const line = hit.role === "user" && currentVisible.filtersThreads && deps.opensOwnChats?.() && store.groupByThread(hit.threadId) ? readMessage(hit.threadId, hit.messageId) : null;
         return line !== null && serverPrompt(line);
       };
+      const branches = new Map<string, ReturnType<Store["branchEnd"]>>();
       const hits = found
         .filter((hit) => currentVisible.thread(hit.threadId) && !promptHit(hit))
         .slice(0, limit)
@@ -686,7 +681,9 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
           const bot = store.botByThread(hit.threadId);
           const group = bot ? undefined : store.groupByThread(hit.threadId);
           if (!bot && !group) return null;
-          const active = onActivePath(hit.threadId, hit.messageId);
+          const branch = branches.get(hit.threadId) ?? store.branchEnd(hit.threadId);
+          branches.set(hit.threadId, branch);
+          const active = branch.holds(hit.messageId);
           if (bot) {
             const task = store.taskByThread(bot.id, hit.threadId);
             return { ...hit, botId: bot.id, name: bot.name, task: task?.title, onActivePath: active };

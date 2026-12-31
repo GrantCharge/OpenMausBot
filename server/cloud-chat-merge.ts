@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { splitTranscriptAttachments } from "../src/lib/composer-attachments.ts";
 import { moveAskText } from "../shared/move-ask.ts";
+import { branchPath as activePath } from "../shared/conversation-branch.ts";
 import { movesThreadToTop } from "../shared/wire.ts";
 import { cleanupStaleAttachmentPartials } from "./attachments.ts";
 import { stampOwner, type CloudOwner } from "./cloud-owner-lines.ts";
@@ -50,14 +51,7 @@ function* conversations(side: ChatsSide): Generator<{ owner: Owner; threadId: st
   }
 }
 
-export function activePath(rows: readonly Message[], leaf: string | null): Message[] {
-  const byId = new Map(rows.map((row) => [row.id, row])), path: Message[] = [], seen = new Set<string>();
-  for (let row = leaf ? byId.get(leaf) : undefined; row && !seen.has(row.id); row = row.parentId ? byId.get(row.parentId) : undefined) {
-    seen.add(row.id);
-    path.push(row);
-  }
-  return path.reverse();
-}
+export { activePath };
 
 /** A conversation's own context summary describes the other computer's session, so it is not added to one both have. */
 function withoutSummaries(thread: ThreadRows, have: ReadonlySet<string>): ThreadRows {

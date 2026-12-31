@@ -1,0 +1,117 @@
+import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { DATA_DIR } from "./config.ts";
+import { closeMessageDb, closeMessageSearch, deleteThread, insertMessage, searchMessages, searchMessagesAsync, updateMessage } from "./message-db.ts";
+import type { SearchHit } from "./message-search-query.ts";
+
+// A small deterministic generator keeps the property cases the same on every run.
+function rng(seed: number) {
+  let state = seed >>> 0;
+  const next = () => ((state = (state * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+  return { next, int: (n: number) => Math.floor(next() * n) };
+}
+
+const words = ["report", "REPORT", "école", "ÉCOLE", "Straße", "STRASSE", "İSTANBUL", "Kelvin KELVIN", "10%_\\", "a\"b", "absent-needle", "🐭 needle"];
+
+/** The public contract: the newest matches in descending at order, with no older match ever before a newer one. */
+function expectNewestMatches(rows: Array<{ at: number; role: string; kind: string; text?: string; tool?: { name?: string } }>, hits: SearchHit[], query: string, limit: number) {
+  const needle = query.trim().toLowerCase();
+  const matching = rows
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => (row.kind === "text" || row.kind === "activity") && ((row.kind === "activity" ? row.tool?.name ?? "" : row.text ?? "").toLowerCase().includes(needle)))
+    .sort((a, b) => b.row.at - a.row.at || a.index - b.index);
+  expect(hits.length).toBe(Math.min(limit, matching.length));
+  for (let index = 1; index < hits.length; index++) expect(hits[index - 1]!.at).toBeGreaterThanOrEqual(hits[index]!.at);
+  const cutoff = hits.at(-1)?.at ?? Number.POSITIVE_INFINITY;
+  for (const { row } of matching) if (row.at > cutoff) expect(hits.some((hit) => hit.at === row.at)).toBe(true);
+  expect(new Set(hits.map((hit) => hit.messageId)).size).toBe(hits.length);
+  for (const hit of hits) {
+    expect(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength).toLowerCase()).toBe(needle.replace(/\s+/g, " "));
+  }
+}
+
+beforeEach(async () => {
+  await closeMessageSearch();
+  closeMessageDb();
+  rmSync(DATA_DIR, { recursive: true, force: true });
+  mkdirSync(DATA_DIR, { recursive: true });
+});
+afterEach(async () => { await closeMessageSearch(); closeMessageDb(); });
+
+describe("message search properties and historical fixes", () => {
+  it("finds the same newest matches as a brute-force scan for random writes, ties, Unicode and limits", () => {
+    const random = rng(0x5eed1234);
+    const rows: Array<{ id: string; threadId: string; at: number; role: string; kind: string; text?: string; tool?: { name: string } }> = [];
+    for (let index = 0; index < 140; index++) {
+      const threadId = `thread-${index % 4}`;
+      const at = 1_770_000_000_000 + random.int(45);
+      const kind = index % 9 === 0 ? "activity" : index % 13 === 0 ? "digest" : "text";
+      const body = `${words[random.int(words.length)]} ${words[random.int(words.length)]} message ${index}`;
+      const message = kind === "activity"
+        ? { id: `m${index}`, at, role: "bot", kind, tool: { name: body, ok: true } }
+        : kind === "digest"
+          ? { id: `m${index}`, at, role: "bot", kind, text: "daily summary" }
+          : { id: `m${index}`, at, role: index % 2 ? "bot" : "user", kind, text: body };
+      rows.push({ ...message, threadId });
+      insertMessage(threadId, message as Parameters<typeof insertMessage>[1]);
+    }
+    // Update and delete make the search index follow live writes as well as inserts.
+    insertMessage("thread-0", { id: "updated", at: 1_770_000_000_100, role: "user", kind: "text", text: "ÉCOLE updated needle" });
+    rows.push({ id: "updated", threadId: "thread-0", at: 1_770_000_000_100, role: "user", kind: "text", text: "ÉCOLE updated needle" });
+    deleteThread("thread-3");
+    for (let index = rows.length - 1; index >= 0; index--) if (rows[index]!.threadId === "thread-3") rows.splice(index, 1);
+
+    for (const query of ["report", "école", "ÉCOLE", "straSSe", "istanbul", "kelvin", "10%_\\", "a\"b", "needle", "absent-needle", "ab", "m1", "daily summary", "updated needle"]) {
+      for (const limit of [1, 7, 40, 100]) {
+        for (const threadId of [undefined, "thread-0", "thread-1", "thread-3"]) {
+          const scoped = threadId ? rows.filter((row) => row.threadId === threadId) : rows;
+          const hits = searchMessages(query, limit, threadId);
+          expectNewestMatches(scoped, hits, query, limit);
+        }
+      }
+    }
+  });
+
+  it("keeps the trigram index in step across inserts, updates, deletes, short terms, NUL and quotes", async () => {
+    insertMessage("t", { id: "one", at: 1, role: "user", kind: "text", text: "ÉCOLE before\u0000needle \"quoted\" 10%_\\" });
+    insertMessage("t", { id: "two", at: 2, role: "bot", kind: "activity", tool: { name: "ReadDocument ÉCOLE", ok: true } });
+    for (const [query, ids] of [
+      ["école", ["two", "one"]], ["before\u0000needle", ["one"]], ["needle", ["one"]], ["\"quoted\"", ["one"]], ["10%_\\", ["one"]], ["readdocument", ["two"]], ["missing", []],
+    ] as const) {
+      expect(searchMessages(query, 40).map((hit) => hit.messageId)).toEqual(ids);
+      expect((await searchMessagesAsync(query, 40)).map((hit) => hit.messageId)).toEqual(ids);
+    }
+    updateMessage("t", { id: "one", at: 3, role: "user", kind: "text", text: "replacement Straße" });
+    insertMessage("t", { id: "three", at: 4, role: "user", kind: "text", text: "new ÉCOLE line" });
+    deleteThread("t");
+    expect(searchMessages("école")).toEqual([]);
+    expect(searchMessages("straße")).toEqual([]);
+  });
+
+  it("migrates an old messages table and still finds rows written outside the normal writer", () => {
+    closeMessageDb();
+    rmSync(DATA_DIR, { recursive: true, force: true });
+    mkdirSync(DATA_DIR, { recursive: true });
+    const file = join(DATA_DIR, "messages.db");
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE messages (thread_id TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, text TEXT, json TEXT NOT NULL, PRIMARY KEY (thread_id, id));`);
+    old.prepare("INSERT INTO messages(thread_id,id,at,role,kind,text,json) VALUES(?,?,?,?,?,?,?)").run("old", "legacy", 10, "user", "text", "Legacy ÉCOLE row", JSON.stringify({ id: "legacy", at: 10, role: "user", kind: "text", text: "Legacy ÉCOLE row" }));
+    old.close();
+
+    expect(searchMessages("école").map((hit) => hit.messageId)).toEqual(["legacy"]);
+    const raw = new DatabaseSync(file);
+    try {
+      // A writer that predates search_haystack leaves NULL and is still covered by the exact fallback scan.
+      raw.prepare("INSERT INTO messages(thread_id,id,at,role,kind,text,json) VALUES(?,?,?,?,?,?,?)").run("old", "raw", 20, "user", "text", "Raw ÉCOLE row", JSON.stringify({ id: "raw", at: 20, role: "user", kind: "text", text: "Raw ÉCOLE row" }));
+    } finally { raw.close(); }
+    expect(searchMessages("école").map((hit) => hit.messageId)).toEqual(["raw", "legacy"]);
+    expect(searchMessages("legacy", 1, "old").map((hit) => hit.messageId)).toEqual(["legacy"]);
+    const check = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(check.prepare("SELECT count(*) AS n FROM messages_search_fts").get()).toEqual({ n: 2 });
+    } finally { check.close(); }
+  });
+});

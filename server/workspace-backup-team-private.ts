@@ -139,7 +139,7 @@ function strip(file: string, remove: (db: DatabaseSync) => void): void {
   try {
     db.exec("BEGIN");
     try { remove(db); db.exec("COMMIT"); } catch (error) { db.exec("ROLLBACK"); throw error; }
-    for (const index of ["messages_fts", "memory_fts"]) if (hasTable(db, index)) db.exec(`INSERT INTO ${index}(${index}) VALUES('rebuild')`);
+    for (const index of ["messages_fts", "memory_fts", "messages_search_fts"]) if (hasTable(db, index)) db.exec(`INSERT INTO ${index}(${index}) VALUES('rebuild')`);
     db.exec("VACUUM");
   } finally {
     db.close();

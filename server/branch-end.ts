@@ -42,6 +42,7 @@ export interface BranchRows {
   leaf: string | null | undefined;
   /** A message with its parent, by id, wherever in the conversation it is. */
   row(id: string): { message: PathMessage; written: number; parentId: string | null } | undefined;
+  links?(leaf: string, limit: number): [string, string | null][];
   /** A message's time and place in the write order; undefined when the conversation has no such message. */
   find(id: string): { at: number; written: number } | undefined;
   /** How many of all its messages, on the branch or not, are from this time or later. */
@@ -55,7 +56,9 @@ const READ_ON_LATER = new Error("read on later");
 
 export class BranchEnd {
   private readonly lines: BranchLine[] = [];
+  private readonly seen = new Set<string>();
   private next: string | null | undefined;
+  private membership?: { ids: Set<string>; next: string | null | undefined };
   private mayRead = Number.POSITIVE_INFINITY;
   private newestSaid: RoomSaid | null = null;
   /** What was asked of the whole conversation: it holds as long as this end is kept, and each page asks everybody's again. */
@@ -85,8 +88,22 @@ export class BranchEnd {
 
   /** Whether a message is on it. */
   holds(id: string): boolean {
+    if (this.seen.has(id)) return true;
+    if (this.rows.links && !Number.isFinite(this.mayRead)) {
+      const path = this.membership ??= { ids: new Set<string>(), next: this.next };
+      while (path.next && !path.ids.has(id)) {
+        const links = this.rows.links(path.next, Math.min(2048, 64 + path.ids.size));
+        if (!links.length) path.next = null;
+        for (const [message, parent] of links) {
+          if (path.ids.has(message)) { path.next = null; break; }
+          path.ids.add(message);
+          path.next = parent;
+        }
+      }
+      return path.ids.has(id);
+    }
     if (!this.find(id)) return false;
-    for (const line of this) if (line.id === id) return true;
+    while (this.readOne()) if (this.seen.has(id)) return true;
     return false;
   }
 
@@ -124,16 +141,18 @@ export class BranchEnd {
 
   /** About what it holds, counted as thread-cache.ts counts a transcript. */
   get bytes(): number {
-    return 200 + (this.lines.length + this.answers.size) * 150 + (this.newestSaid ? 200 + this.newestSaid.text.length : 0);
+    return 240 + this.lines.length * 180 + (this.membership?.ids.size ?? 0) * 100 + this.answers.size * 150 + (this.newestSaid ? 200 + this.newestSaid.text.length : 0);
   }
 
   private readOne(): boolean {
-    if (!this.next) return false;
+    if (!this.next || this.seen.has(this.next)) return false;
     if (this.mayRead-- <= 0) throw READ_ON_LATER;
-    const found = this.rows.row(this.next);
+    const id = this.next;
+    const found = this.rows.row(id);
     this.next = found?.parentId;
-    if (!found) return false;
+    if (!found || found.message.id !== id) { this.next = null; return false; }
     const { message, written } = found;
+    this.seen.add(message.id);
     this.lines.push({ id: message.id, at: message.at ?? 0, written, reply: isReply(message), ...(personSaid(message) && message.sender?.id ? { by: message.sender.id } : {}) });
     this.newestSaid ??= saidIn(message);
     return true;
@@ -144,9 +163,14 @@ export class BranchEnd {
 export function loadedRows({ messages, activeLeafId }: { messages: readonly PathMessage[]; activeLeafId: string | null | undefined }): BranchRows {
   // A parent stands before its child, nearly always just before it, and after it only when it was put in there later.
   let below = messages.length;
+  let positions: Map<string, number> | undefined;
   const indexOf = (id: string) => {
-    for (let index = below - 1; index >= 0; index--) if (messages[index]!.id === id) return index;
-    return messages.findIndex((message) => message.id === id);
+    if (!positions) {
+      for (let index = below - 1; index >= 0; index--) if (messages[index]!.id === id) return index;
+      positions = new Map();
+      messages.forEach(({ id }, index) => positions!.set(id, index));
+    }
+    return positions.get(id) ?? -1;
   };
   return {
     leaf: activeLeafId,
@@ -157,7 +181,7 @@ export function loadedRows({ messages, activeLeafId }: { messages: readonly Path
       return { message, written: index, parentId: message.parentId ?? null };
     },
     find(id) {
-      const index = messages.findLastIndex((message) => message.id === id);
+      const index = positions ? positions.get(id) ?? -1 : messages.findLastIndex((message) => message.id === id);
       return index < 0 ? undefined : { at: messages[index]!.at ?? 0, written: index };
     },
     since: (at) => messages.reduce((count, message) => count + ((message.at ?? 0) >= at ? 1 : 0), 0),
@@ -165,6 +189,18 @@ export function loadedRows({ messages, activeLeafId }: { messages: readonly Path
   };
 }
 
+const BRANCH_LINKS = `
+  WITH RECURSIVE branch(id, parent) AS (
+    VALUES(NULL, ?)
+    UNION ALL
+    SELECT m.id, COALESCE(json_extract(m.json, '$.parentId'),
+      CASE WHEN json_type(m.json, '$.parentId') IS NULL THEN (
+        SELECT id FROM messages prev WHERE prev.thread_id = m.thread_id AND prev.rowid < m.rowid ORDER BY prev.rowid DESC LIMIT 1
+      ) END)
+    FROM branch b JOIN messages m ON m.thread_id = ? AND m.id = b.parent
+    WHERE b.parent <> '' LIMIT ?
+  )
+  SELECT json_group_array(json_array(id, parent)) AS links FROM branch WHERE id IS NOT NULL`;
 const ROW = "SELECT rowid AS written, json FROM messages WHERE thread_id = ? AND id = ?";
 const ROW_BEFORE = "SELECT id FROM messages WHERE thread_id = ? AND rowid < ? ORDER BY rowid DESC LIMIT 1";
 const PLACE = "SELECT at, rowid AS written FROM messages WHERE thread_id = ? AND id = ?";
@@ -175,6 +211,7 @@ const WRITTEN_AFTER = "SELECT count(*) AS count FROM messages WHERE thread_id = 
 export function storedRows(threadId: string): BranchRows {
   return {
     leaf: readStoredActiveLeaf(threadId) || lastMessageId(threadId),
+    links: (leaf, limit) => JSON.parse(prepared(BRANCH_LINKS).get(leaf, threadId, limit + 1)!.links as string),
     row(id) {
       const stored = prepared(ROW).get(threadId, id) as { written: number; json: string } | undefined;
       if (!stored) return undefined;

@@ -17,6 +17,7 @@ import { userErrorFields, userErrorThrown } from "./user-errors.ts";
 import { WORKSPACE_BACKUP_CLIENT_KEYS } from "../shared/workspace-backup-client.ts";
 import { INSTRUCTION_FILE, restoreWorkspacePaths, validRelative } from "./workspace-backup-paths.ts";
 import { cjkSearchText } from "./cjk-search.ts";
+import { searchHaystackFor } from "./message-search-query.ts";
 import { setAsideRequestFor, threadRowsFile, linkStateFile, backupScopeExcluded, browserProfileFolder, bytecodeCache, canOmitRuntimeLink, canOmitSpecialFile, carriedTwice, coreOnlyKeptDir, dataRelativePath, examplePaths, ephemeralWorkspaceTokenPath, excludedSymlinkTargetPath, excludedWalkPath, installedDependencyFolder, legacyMailboxCredentialPath, legacyVmAppProfilePath, managedTaskSkillLink, nestedCacheFolder, pathUnder, portableWorkspaceConfig, preserveDestinationVmHomeDirs, restoredWorkspaceConfig, topLevelLinksOut, type FollowedTopLevelLink } from "./workspace-backup-policy.ts";
 import { omittedAsTeamPrivate, routinesWithoutTeamPrivate, stripTeamPrivate, TEAM_PRIVATE_NOTE, teamPrivateAttachments, teamPrivateThreads, withoutTeamPrivate } from "./workspace-backup-team-private.ts";
 import { flushLaterSaves } from "./save-batch.ts"; import { materializedRegistryRecords, readRegistryFolder, type RegistryPart } from "./registry-folder.ts";
@@ -670,14 +671,18 @@ function prepareRestore(dataDir: string, id: string, manifest: AnyStagedManifest
     try {
       db.exec("BEGIN");
       if (manifest.sourceDataDir !== resolve(dataDir)) {
-        const searchText = (db.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).some((column) => column.name === "search_text");
-        const update = db.prepare(`UPDATE messages SET json = ?, text = ?${searchText ? ", search_text = ?" : ""} WHERE thread_id = ? AND id = ?`);
+        const columns = (db.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).map((column) => column.name);
+        const searchText = columns.includes("search_text"), searchHaystack = columns.includes("search_haystack");
+        const update = db.prepare(`UPDATE messages SET json = ?, text = ?${searchText ? ", search_text = ?" : ""}${searchHaystack ? ", search_haystack = ?" : ""} WHERE thread_id = ? AND id = ?`);
         for (const row of db.prepare("SELECT thread_id, id, json FROM messages").iterate()) {
           const message: unknown = JSON.parse(String(row.json));
           paths.message(message);
           const json = JSON.stringify(message);
           const text = record(message) && typeof message.text === "string" ? message.text : null;
-          if (json !== row.json) update.run(json, text, ...(searchText ? [cjkSearchText(text)] : []), row.thread_id, row.id);
+          const kind = record(message) && typeof message.kind === "string" ? message.kind : null;
+          const tool = record(message) && record(message.tool) ? message.tool : null;
+          const toolName = tool && typeof tool.name === "string" ? tool.name : null;
+          if (json !== row.json) update.run(json, text, ...(searchText ? [cjkSearchText(text)] : []), ...(searchHaystack ? [searchHaystackFor(kind, text, toolName)] : []), row.thread_id, row.id);
         }
       }
       // Import is not a restart: the source may still be running, so never execute a copy of its pending work.

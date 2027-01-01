@@ -268,6 +268,7 @@ export function deliveredCopy(
   }
   const inScope: Exclude<BotAttachment, { kind: "audio" }>[] = [];
   for (let message: Message | undefined = reply; message?.role === "bot"; message = message.parentId ? byId.get(message.parentId) : undefined) {
+    byId.delete(message.id);
     if (message.from?.botId !== author) continue;
     for (const attachment of message.attachments ?? []) {
       if (attachment.kind === "audio") continue;

@@ -53,7 +53,11 @@ export function unreadThreadPosts(messages: readonly Message[]): { text: string;
 
 /** Whether a thread waits on this turn's work (walking up from `from`): the turn's reply already reaches it. */
 export function threadWaitsOn(coordinator: Pick<Coordinator, "node">, from: string, threadId: string): boolean {
-  for (let node = coordinator.node(from); node; node = node.parentId ? coordinator.node(node.parentId) : undefined) if (node.threadId === threadId) return true;
+  const seen = new Set<string>();
+  for (let node = coordinator.node(from); node; node = node.parentId ? coordinator.node(node.parentId) : undefined) {
+    if (node.threadId === threadId || seen.has(node.id)) return true;
+    seen.add(node.id);
+  }
   return false;
 }
 

@@ -17,7 +17,7 @@ import { PEER_NOTE_HEAD_CHARS, recallRows, memoryRows, type RecallRow } from "./
 import { ensureNotificationLog } from "./message-db-notification-schema.ts";
 import { ensureThreadPurges } from "./thread-purges.ts";
 import { MessageSearchWorker } from "./message-search-worker.ts"; import { messageRow, messageWritten, UPDATE_MESSAGE, UPSERT_MESSAGE } from "./message-writes.ts";
-import { searchMessagesInDatabase, type SearchHit } from "./message-search-query.ts";
+import { ensureMessageSearchIndex, SEARCH_INDEX_SQL, searchMessagesInDatabase, type SearchHit } from "./message-search-query.ts";
 import type { Notification, NotificationLogEntry } from "../shared/notification.ts";
 export type { SearchHit } from "./message-search-query.ts";
 export { workingGoalRunMessages } from "./message-db-goals.ts";
@@ -72,6 +72,7 @@ function open(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS messages_thread_at ON messages(thread_id, at);
     -- Partial, so no other query's plan can move onto them: only a statement that repeats the WHERE may use one.
     ${BOT_TEXT_MESSAGE_INDEXES_SQL}
+    ${SEARCH_INDEX_SQL}
     CREATE INDEX IF NOT EXISTS messages_thread_order ON messages(thread_id, ${ORDERING_AT}) WHERE ${ORDERING_ROW};
     CREATE INDEX IF NOT EXISTS messages_work_at ON messages(kind, at) WHERE ${WORK_KINDS};
     CREATE INDEX IF NOT EXISTS messages_cards_at ON messages(kind, at) WHERE ${CARD_KINDS};
@@ -107,6 +108,7 @@ function open(): DatabaseSync {
   ensureNotificationLog(db);
   ensureThreadPurges(db);
   ensureRecallIndex(db);
+  ensureMessageSearchIndex(db);
   ensureMemoryIndex(db);
   return db;
 }
@@ -446,7 +448,7 @@ export function importThread(threadId: string, messages: Message[], activeLeafId
         preparedOn(database, "SELECT 1 FROM thread_state WHERE thread_id = ?").get(threadId))) {
       throw new Error("Cannot import over an existing conversation");
     }
-    const insert = relinked && preparedOn(database, "INSERT INTO messages (thread_id, id, at, role, kind, text, json, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    const insert = relinked && preparedOn(database, "INSERT INTO messages (thread_id, id, at, role, kind, text, json, search_text, search_haystack) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
     for (const message of messages) {
       if (insert) { const row = messageRow(threadId, message); insert.run(...row); messageWritten(row[6]); attachmentNameIndex.written(threadId, message.id, row[6]); }
       else insertMessage(threadId, message);

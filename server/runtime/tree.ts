@@ -115,9 +115,11 @@ export function* stallHeads(store: RuntimeStore, live: readonly Assignment[]): G
 /** The nodes a stall of `head` ends or counts as its progress. */
 export function stallTree(store: RuntimeStore, head: Assignment): Assignment[] {
   if (head.id === head.rootId) return store.all({ rootId: head.id });
-  const tree = [head];
-  for (const n of tree) if (!isTerminal(n)) tree.push(...store.children(n.id));
-  return tree;
+  const tree = new Map([[head.id, head]]);
+  for (const n of tree.values()) {
+    if (!isTerminal(n)) for (const child of store.children(n.id)) if (!tree.has(child.id)) tree.set(child.id, child);
+  }
+  return [...tree.values()];
 }
 
 export const awaited = (children: readonly Assignment[]): Assignment[] => children.filter(c => c.reply !== "none");
@@ -148,9 +150,9 @@ export function path(store: RuntimeStore, n: Assignment): Assignment[] {
   for (let cur: Assignment | undefined = n; cur; cur = cur.parentId ? store.get(cur.parentId) : undefined) {
     if (seen.has(cur.id)) throw new Error("Invalid assignment ancestry");
     seen.add(cur.id);
-    out.unshift(cur);
+    out.push(cur);
   }
-  return out;
+  return out.reverse();
 }
 
 /** Matches the "<status>: rerun <n>" detail restart reconciliation writes: a rerun anchors at the turn before the cut one. */

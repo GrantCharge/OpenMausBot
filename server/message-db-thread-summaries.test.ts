@@ -124,6 +124,19 @@ describe("room thread summaries", () => {
     expect(back.latest?.map((line) => line.text)).toEqual(["Which day?", "Friday"]);
   });
 
+  it("ends on a parent loop in the shown branch instead of walking it for ever", () => {
+    at += 1_000;
+    const a = { id: "loop-a", at, role: "user", kind: "text", text: "Start", parentId: "loop-b" } as Message;
+    const b = { id: "loop-b", at: at + 1_000, role: "bot", kind: "text", text: "Reply", parentId: "loop-a", from: { botId: "kiwi", name: "kiwi", color: "blue" }, turnId: "t-loop", turnTerminal: true } as Message;
+    // A second person line beside "Start" marks the thread as branched, so the summary walks the shown branch.
+    const c = { id: "loop-c", at: at + 2_000, role: "user", kind: "text", text: "Start again", parentId: "loop-b" } as Message;
+    mdb.importThread("loop", [a, b, c], "loop-b");
+    const started = Date.now();
+    const [summary] = roomThreadSummaries(["loop"]);
+    expect(Date.now() - started, "the walk stops at once").toBeLessThan(5_000);
+    expect(summary.threadId).toBe("loop");
+  });
+
   it("reads an edited first line as the thread's first line", () => {
     add("i", person("Draft", { parentId: null }));
     const edited = add("i", person("Final words", { parentId: null }));

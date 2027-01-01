@@ -1,18 +1,10 @@
+import { branchPath } from "../../shared/conversation-branch.ts";
 import { peerLine } from "../../src/lib/peer-message.ts";
 import { isReceipt } from "../../src/lib/receipts.ts";
 import type { MessagePage } from "../routes/threads.ts";
 import { approxBytes } from "../thread-cache.ts";
 
 type Row = { id: string; role?: string; kind?: string; text?: string; tool?: unknown; parentId?: string | null };
-
-/** The branch a client draws, oldest first: the chain up from the active leaf, or every row when the leaf is not held. */
-function branchOf(rows: readonly Row[], leafId: string | null | undefined): readonly Row[] {
-  const byId = new Map(rows.map((row) => [row.id, row]));
-  if (!leafId || !byId.has(leafId)) return rows;
-  const path: Row[] = [];
-  for (let row = byId.get(leafId); row; row = row.parentId ? byId.get(row.parentId) : undefined) path.push(row);
-  return path.reverse();
-}
 
 const isPerson = (row: Row) => row.role === "user" && !peerLine(row as Parameters<typeof peerLine>[0]);
 const notReceipt = (row: Row) => !isReceipt({ kind: row.kind ?? "" });
@@ -69,7 +61,8 @@ export class HeldTail<P extends MessagePage = MessagePage> {
   constructor(page: P, floor: number, limit: number, cursorId?: string) {
     const rows = page.messages as Row[];
     const at = new Map(rows.map((row, index) => [row.id, index]));
-    const branch = branchOf(rows, page.activeLeafId);
+    const path = branchPath(rows, page.activeLeafId);
+    const branch = path.length ? path : rows;
     const { person, others } = readLines(rows, branch, page.activeLeafId, at);
     const shared = Math.min(Math.max(0, rows.length - floor), ...others.filter((index) => index >= 0));
     this.start = person < 0 ? shared : Math.min(shared, person);

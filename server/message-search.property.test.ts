@@ -17,13 +17,15 @@ function rng(seed: number) {
 const words = ["report", "REPORT", "école", "ÉCOLE", "Straße", "STRASSE", "İSTANBUL", "Kelvin KELVIN", "10%_\\", "a\"b", "absent-needle", "🐭 needle"];
 
 /** The public contract: the newest matches in descending at order, with no older match ever before a newer one. */
-function expectNewestMatches(rows: Array<{ at: number; role: string; kind: string; text?: string; tool?: { name?: string } }>, hits: SearchHit[], query: string, limit: number) {
+function expectNewestMatches(rows: Array<{ id: string; threadId: string; at: number; role: string; kind: string; text?: string; tool?: { name?: string } }>, hits: SearchHit[], query: string, limit: number) {
   const needle = query.trim().toLowerCase();
   const matching = rows
     .map((row, index) => ({ row, index }))
     .filter(({ row }) => (row.kind === "text" || row.kind === "activity") && ((row.kind === "activity" ? row.tool?.name ?? "" : row.text ?? "").toLowerCase().includes(needle)))
     .sort((a, b) => b.row.at - a.row.at || a.index - b.index);
   expect(hits.length).toBe(Math.min(limit, matching.length));
+  // Ties on at keep write order, so the exact ordered list is fixed.
+  expect(hits.map((hit) => `${hit.threadId}/${hit.messageId}`)).toEqual(matching.slice(0, limit).map(({ row }) => `${row.threadId}/${row.id}`));
   for (let index = 1; index < hits.length; index++) expect(hits[index - 1]!.at).toBeGreaterThanOrEqual(hits[index]!.at);
   const cutoff = hits.at(-1)?.at ?? Number.POSITIVE_INFINITY;
   for (const { row } of matching) if (row.at > cutoff) expect(hits.some((hit) => hit.at === row.at)).toBe(true);
@@ -121,5 +123,47 @@ describe("message search properties and historical fixes", () => {
     try {
       expect(check.prepare("SELECT count(*) AS n FROM messages_search_fts").get()).toEqual({ n: 2 });
     } finally { check.close(); }
+  });
+
+  it("forgets the old words when a raw write changes a row's text but not its haystack", () => {
+    insertMessage("t", { id: "row", at: 1, role: "user", kind: "text", text: "old wording" });
+    expect(searchMessages("old wording").map((hit) => hit.messageId)).toEqual(["row"]);
+    closeMessageDb();
+    const raw = new DatabaseSync(join(DATA_DIR, "messages.db"));
+    try {
+      raw.prepare("UPDATE messages SET text = ?, json = json_set(json, '$.text', ?) WHERE id = 'row'").run("fresh phrase", "fresh phrase");
+      expect(raw.prepare("SELECT search_haystack AS h FROM messages WHERE id = 'row'").get(), "the stale haystack is cleared").toEqual({ h: null });
+    } finally { raw.close(); }
+    expect(searchMessages("old wording")).toEqual([]);
+    expect(searchMessages("fresh phrase").map((hit) => hit.messageId)).toEqual(["row"]);
+  });
+
+  it("backfills a row whose tool name is not a string without failing", () => {
+    closeMessageDb();
+    rmSync(DATA_DIR, { recursive: true, force: true });
+    mkdirSync(DATA_DIR, { recursive: true });
+    const file = join(DATA_DIR, "messages.db");
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE messages (thread_id TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, text TEXT, json TEXT NOT NULL, PRIMARY KEY (thread_id, id));`);
+    const add = old.prepare("INSERT INTO messages(thread_id,id,at,role,kind,text,json) VALUES(?,?,?,?,?,?,?)");
+    add.run("old", "numeric", 10, "bot", "activity", null, JSON.stringify({ id: "numeric", at: 10, role: "bot", kind: "activity", tool: { name: 42, ok: true } }));
+    add.run("old", "words", 20, "user", "text", "findable words", JSON.stringify({ id: "words", at: 20, role: "user", kind: "text", text: "findable words" }));
+    old.close();
+    expect(searchMessages("findable").map((hit) => hit.messageId)).toEqual(["words"]);
+    expect(searchMessages("42")).toEqual([]);
+  });
+
+  it("rebuilds the index when one of its triggers is missing", () => {
+    insertMessage("t", { id: "before", at: 1, role: "user", kind: "text", text: "needle before" });
+    closeMessageDb();
+    const raw = new DatabaseSync(join(DATA_DIR, "messages.db"));
+    try {
+      raw.exec("DROP TRIGGER messages_search_ai");
+      raw.prepare("INSERT INTO messages(thread_id,id,at,role,kind,text,json,search_haystack) VALUES(?,?,?,?,?,?,?,?)")
+        .run("t", "unindexed", 2, "user", "text", "needle unindexed", JSON.stringify({ id: "unindexed", at: 2, role: "user", kind: "text", text: "needle unindexed" }), "needle unindexed");
+    } finally { raw.close(); }
+    expect(searchMessages("needle").map((hit) => hit.messageId)).toEqual(["unindexed", "before"]);
+    insertMessage("t", { id: "after", at: 3, role: "user", kind: "text", text: "needle after" });
+    expect(searchMessages("needle").map((hit) => hit.messageId)).toEqual(["after", "unindexed", "before"]);
   });
 });

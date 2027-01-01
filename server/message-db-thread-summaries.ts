@@ -27,7 +27,7 @@ const BRANCHED = `SELECT thread_id AS threadId ${LINE_ROWS} AND role = 'user' AN
 /** The rows on a thread's shown branch, walked from its active leaf up its parents. Each step parses a row's JSON,
  * so only branched threads take this walk. */
 const ON_PATH = `WITH RECURSIVE path(thread_id, id) AS (SELECT thread_id, active_leaf_id FROM thread_state WHERE ${IN_THREADS} ` +
-  "AND active_leaf_id IS NOT NULL UNION ALL SELECT m.thread_id, json_extract(m.json, '$.parentId') FROM path p " +
+  "AND active_leaf_id IS NOT NULL UNION SELECT m.thread_id, json_extract(m.json, '$.parentId') FROM path p " +
   "JOIN messages m ON m.thread_id = p.thread_id AND m.id = p.id WHERE json_extract(m.json, '$.parentId') IS NOT NULL)";
 const PATH_ONLY = " AND id IN (SELECT path.id FROM path WHERE path.thread_id = messages.thread_id)";
 

@@ -17,14 +17,14 @@ function rng(seed: number) {
 const words = ["report", "REPORT", "école", "ÉCOLE", "Straße", "STRASSE", "İSTANBUL", "Kelvin KELVIN", "10%_\\", "a\"b", "absent-needle", "🐭 needle"];
 
 /** The public contract: the newest matches in descending at order, with no older match ever before a newer one. */
-function expectNewestMatches(rows: Array<{ id: string; threadId: string; at: number; role: string; kind: string; text?: string; tool?: { name?: string } }>, hits: SearchHit[], query: string, limit: number) {
+function expectNewestMatches(rows: Array<{ id: string; threadId: string; at: number; role: string; kind: string; text?: string; tool?: { name?: string } }>, hits: SearchHit[], query: string, limit: number, scoped = false) {
   const needle = query.trim().toLowerCase();
   const matching = rows
     .map((row, index) => ({ row, index }))
     .filter(({ row }) => (row.kind === "text" || row.kind === "activity") && ((row.kind === "activity" ? row.tool?.name ?? "" : row.text ?? "").toLowerCase().includes(needle)))
-    .sort((a, b) => b.row.at - a.row.at || a.index - b.index);
+    .sort((a, b) => b.row.at - a.row.at || (scoped ? b.index - a.index : a.index - b.index));
   expect(hits.length).toBe(Math.min(limit, matching.length));
-  // Ties on at keep write order, so the exact ordered list is fixed.
+  // Ties on at keep write order (newest row first inside one thread, as the base did), so the exact ordered list is fixed.
   expect(hits.map((hit) => `${hit.threadId}/${hit.messageId}`)).toEqual(matching.slice(0, limit).map(({ row }) => `${row.threadId}/${row.id}`));
   for (let index = 1; index < hits.length; index++) expect(hits[index - 1]!.at).toBeGreaterThanOrEqual(hits[index]!.at);
   const cutoff = hits.at(-1)?.at ?? Number.POSITIVE_INFINITY;
@@ -71,7 +71,7 @@ describe("message search properties and historical fixes", () => {
         for (const threadId of [undefined, "thread-0", "thread-1", "thread-3"]) {
           const scoped = threadId ? rows.filter((row) => row.threadId === threadId) : rows;
           const hits = searchMessages(query, limit, threadId);
-          expectNewestMatches(scoped, hits, query, limit);
+          expectNewestMatches(scoped, hits, query, limit, Boolean(threadId));
         }
       }
     }
@@ -165,5 +165,70 @@ describe("message search properties and historical fixes", () => {
     expect(searchMessages("needle").map((hit) => hit.messageId)).toEqual(["unindexed", "before"]);
     insertMessage("t", { id: "after", at: 3, role: "user", kind: "text", text: "needle after" });
     expect(searchMessages("needle").map((hit) => hit.messageId)).toEqual(["after", "unindexed", "before"]);
+  });
+
+  it("keeps the index whole when a raw write moves a row and changes its text in one statement", () => {
+    insertMessage("t", { id: "row", at: 1, role: "user", kind: "text", text: "old wording" });
+    closeMessageDb();
+    const raw = new DatabaseSync(join(DATA_DIR, "messages.db"));
+    try {
+      raw.exec("UPDATE messages SET rowid = 4242, text = 'newest words' WHERE id = 'row'");
+      raw.exec("INSERT INTO messages_search_fts(messages_search_fts, rank) VALUES ('integrity-check', 1)");
+    } finally { raw.close(); }
+    expect(searchMessages("old wording")).toEqual([]);
+    expect(searchMessages("newest words").map((hit) => hit.messageId)).toEqual(["row"]);
+  });
+
+  it("passes FTS5's content check after inserts, digests, raw rows, stale edits and deletes", () => {
+    insertMessage("t", { id: "a", at: 1, role: "user", kind: "text", text: "first words" });
+    insertMessage("t", { id: "d", at: 2, role: "bot", kind: "digest", text: "daily summary" });
+    updateMessage("t", { id: "a", at: 3, role: "user", kind: "text", text: "second words" });
+    closeMessageDb();
+    const raw = new DatabaseSync(join(DATA_DIR, "messages.db"));
+    try {
+      raw.prepare("INSERT INTO messages(thread_id,id,at,role,kind,text,json) VALUES(?,?,?,?,?,?,?)").run("t", "raw", 4, "user", "text", "raw words", JSON.stringify({ id: "raw", at: 4, role: "user", kind: "text", text: "raw words" }));
+      raw.exec("UPDATE messages SET text = 'edited words' WHERE id = 'a'");
+      raw.exec("DELETE FROM messages WHERE id = 'd'");
+      raw.exec("INSERT INTO messages_search_fts(messages_search_fts, rank) VALUES ('integrity-check', 1)");
+    } finally { raw.close(); }
+    expect(searchMessages("words").map((hit) => hit.messageId)).toEqual(["raw", "a"]);
+  });
+
+  it("computes every haystack again when it repairs a missing trigger, so no old words survive", () => {
+    insertMessage("t", { id: "row", at: 1, role: "user", kind: "text", text: "old wording" });
+    closeMessageDb();
+    const raw = new DatabaseSync(join(DATA_DIR, "messages.db"));
+    try {
+      raw.exec("DROP TRIGGER messages_search_au");
+      raw.exec("UPDATE messages SET text = 'newest wording' WHERE id = 'row'");
+    } finally { raw.close(); }
+    expect(searchMessages("old wording")).toEqual([]);
+    expect(searchMessages("newest wording").map((hit) => hit.messageId)).toEqual(["row"]);
+  });
+
+  it("opens a legacy database whose tool name is a JSON integer too big for a JavaScript number", () => {
+    closeMessageDb();
+    rmSync(DATA_DIR, { recursive: true, force: true });
+    mkdirSync(DATA_DIR, { recursive: true });
+    const old = new DatabaseSync(join(DATA_DIR, "messages.db"));
+    old.exec(`CREATE TABLE messages (thread_id TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, text TEXT, json TEXT NOT NULL, PRIMARY KEY (thread_id, id));`);
+    const add = old.prepare("INSERT INTO messages(thread_id,id,at,role,kind,text,json) VALUES(?,?,?,?,?,?,?)");
+    add.run("old", "huge", 10, "user", "text", "huge tool row", '{"id":"huge","at":10,"role":"user","kind":"text","text":"huge tool row","tool":{"name":9007199254740993}}');
+    old.close();
+    expect(searchMessages("huge tool").map((hit) => hit.messageId)).toEqual(["huge"]);
+  });
+
+  it("matches a tool name with a lone surrogate the same way as the exact scan", () => {
+    insertMessage("t", { id: "tool", at: 1, role: "bot", kind: "activity", tool: { name: "xa\ud842e中 long enough", ok: true } });
+    const exact = (query: string) => {
+      const file = join(DATA_DIR, "messages.db");
+      const check = new DatabaseSync(file, { readOnly: true });
+      try {
+        return (check.prepare("SELECT json_extract(json, '$.tool.name') AS name FROM messages WHERE id = 'tool'").get() as { name: string }).name.toLowerCase().includes(query);
+      } finally { check.close(); }
+    };
+    for (const query of ["a\ufffde", "a\ufffd\ufffd\ufffde", "long enough", "中 long"]) {
+      expect(searchMessages(query).length > 0, query).toBe(exact(query));
+    }
   });
 });

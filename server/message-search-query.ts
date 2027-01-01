@@ -13,23 +13,38 @@ export interface SearchHit {
 }
 
 const SEARCHABLE = "kind IN ('text', 'activity')";
+/** A row's tool name, read only when it is a JSON string: node:sqlite throws on a JSON integer past 2^53, and a
+ * name that is not a string matches nothing anyway. */
+const toolName = (json: string) => `CASE json_type(${json}, '$.tool.name') WHEN 'text' THEN json_extract(${json}, '$.tool.name') END`;
 export const SEARCH_INDEX_SQL = `CREATE INDEX IF NOT EXISTS messages_search_at ON messages(at DESC) WHERE ${SEARCHABLE};`;
 export const SEARCH_MISSING_INDEX_SQL = `CREATE INDEX IF NOT EXISTS messages_search_missing ON messages(at DESC) WHERE search_haystack IS NULL AND ${SEARCHABLE};`;
 
 /** The exact lowercase text message search compares against: a message's text, or an activity's tool name. A value
- * that is not a string (a legacy row's numeric tool name) matches nothing, as the exact scan's matcher ignores it. */
+ * that is not a string (a legacy row's numeric tool name) matches nothing, as the exact scan's matcher ignores it. A tool
+ * name with a lone UTF-16 surrogate gets no haystack: SQLite stores the JSON copy and a bound copy of it differently, so
+ * only the exact scan, which reads the JSON, matches it the same way as before. */
 export function searchHaystackFor(kind: string | null | undefined, text: unknown, toolName: unknown): string | null {
   const fold = (value: unknown) => (typeof value === "string" ? value.toLowerCase() : "");
   if (kind === "text") return fold(text);
-  if (kind === "activity") return fold(toolName);
+  if (kind === "activity") return typeof toolName === "string" && hasLoneSurrogate(toolName) ? null : fold(toolName);
   return null;
 }
 
-const SEARCH_VERSION = "2";
-const SEARCH_TRIGGERS = ["messages_search_ai", "messages_search_ad", "messages_search_au", "messages_search_stale"] as const;
+const SEARCH_VERSION = "3";
+const SEARCH_TRIGGERS = ["messages_search_ai", "messages_search_ad", "messages_search_au"] as const;
+/** A row whose searched words changed while its haystack did not: a writer that does not know search_haystack (an older
+ * build after a rollback, or a raw edit) left it behind. */
+const STALE = "(new.search_haystack IS NOT NULL AND new.search_haystack IS old.search_haystack AND (old.kind IS NOT new.kind OR CASE new.kind " +
+  "WHEN 'text' THEN old.text IS NOT new.text " +
+  "WHEN 'activity' THEN json_extract(old.json, '$.tool.name') IS NOT json_extract(new.json, '$.tool.name') ELSE 1 END))";
 
 /** Keeps the trigram index beside messages in step, and fills it once for an existing database. Every check runs under
- * the write lock, so two processes opening the same file at once cannot both add the column or both rebuild. */
+ * the write lock, so two processes opening the same file at once cannot both add the column or both rebuild.
+ * The index holds one entry for every message row, NULL haystacks included, exactly as FTS5's 'rebuild' writes it, so
+ * its external-content integrity check holds. The triggers rely on SQLite's default recursive_triggers = OFF: the
+ * update trigger's own UPDATE must not fire it again. A raw INSERT OR REPLACE of an existing row skips the delete
+ * trigger under that default and leaves an orphan entry; the search joins back to messages and checks the haystack, so
+ * such an entry never shows as a hit, and the next version rebuild removes it. This app's writers upsert instead. */
 export function ensureMessageSearchIndex(db: DatabaseSync): void {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -41,36 +56,31 @@ export function ensureMessageSearchIndex(db: DatabaseSync): void {
     const triggers = (db.prepare(`SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name IN (${SEARCH_TRIGGERS.map(() => "?").join(", ")})`)
       .get(...SEARCH_TRIGGERS) as { n: number }).n;
     if (version !== SEARCH_VERSION || !hasIndex || triggers !== SEARCH_TRIGGERS.length) {
-      db.exec(`${SEARCH_TRIGGERS.map((name) => `DROP TRIGGER IF EXISTS ${name};`).join(" ")} DROP TABLE IF EXISTS messages_search_fts;`);
+      // messages_search_stale belonged to version 2.
+      db.exec(`${[...SEARCH_TRIGGERS, "messages_search_stale"].map((name) => `DROP TRIGGER IF EXISTS ${name};`).join(" ")} DROP TABLE IF EXISTS messages_search_fts;`);
+      // A repair cannot trust any stored haystack: a write made while a trigger was missing may have left an old one.
+      // So every row's is computed again. Only a string tool name is read out, since a huge JSON integer cannot be read as a number.
       const update = db.prepare("UPDATE messages SET search_haystack = ? WHERE rowid = ?");
-      for (const row of db.prepare("SELECT rowid, kind, text, json_extract(json, '$.tool.name') AS tool_name FROM messages WHERE search_haystack IS NULL AND kind IN ('text', 'activity')").iterate()) {
-        update.run(searchHaystackFor(row.kind as string, row.text, row.tool_name), row.rowid as number);
+      for (const row of db.prepare(`SELECT rowid, kind, text, search_haystack, ${toolName("json")} AS tool_name FROM messages`).iterate()) {
+        const haystack = searchHaystackFor(row.kind as string, row.text, row.tool_name);
+        if (haystack !== row.search_haystack) update.run(haystack, row.rowid as number);
       }
       db.exec(`
         CREATE VIRTUAL TABLE messages_search_fts USING fts5(
           search_haystack, content='messages', content_rowid='rowid', tokenize='trigram'
         );
-        CREATE TRIGGER messages_search_ai AFTER INSERT ON messages WHEN new.search_haystack IS NOT NULL BEGIN
+        CREATE TRIGGER messages_search_ai AFTER INSERT ON messages BEGIN
           INSERT INTO messages_search_fts(rowid, search_haystack) VALUES (new.rowid, new.search_haystack);
         END;
-        CREATE TRIGGER messages_search_ad AFTER DELETE ON messages WHEN old.search_haystack IS NOT NULL BEGIN
+        CREATE TRIGGER messages_search_ad AFTER DELETE ON messages BEGIN
           INSERT INTO messages_search_fts(messages_search_fts, rowid, search_haystack) VALUES ('delete', old.rowid, old.search_haystack);
         END;
+        -- One trigger moves the entry and clears a stale haystack, in that order, so the old entry leaves exactly once.
         CREATE TRIGGER messages_search_au AFTER UPDATE ON messages
-        WHEN old.search_haystack IS NOT new.search_haystack OR old.rowid IS NOT new.rowid BEGIN
-          INSERT INTO messages_search_fts(messages_search_fts, rowid, search_haystack)
-            SELECT 'delete', old.rowid, old.search_haystack WHERE old.search_haystack IS NOT NULL;
-          INSERT INTO messages_search_fts(rowid, search_haystack)
-            SELECT new.rowid, new.search_haystack WHERE new.search_haystack IS NOT NULL;
-        END;
-        -- A writer that does not know search_haystack (an older build after a rollback) can change the searched text and
-        -- leave the old haystack. Clear it so the row drops out of the index and the exact scan of NULL rows finds it.
-        CREATE TRIGGER messages_search_stale AFTER UPDATE OF kind, text, json ON messages
-        WHEN new.search_haystack IS NOT NULL AND new.search_haystack IS old.search_haystack AND (old.kind IS NOT new.kind OR CASE new.kind
-          WHEN 'text' THEN old.text IS NOT new.text
-          WHEN 'activity' THEN json_extract(old.json, '$.tool.name') IS NOT json_extract(new.json, '$.tool.name')
-          ELSE 1 END) BEGIN
-          UPDATE messages SET search_haystack = NULL WHERE rowid = new.rowid;
+        WHEN old.search_haystack IS NOT new.search_haystack OR old.rowid IS NOT new.rowid OR ${STALE} BEGIN
+          INSERT INTO messages_search_fts(messages_search_fts, rowid, search_haystack) VALUES ('delete', old.rowid, old.search_haystack);
+          INSERT INTO messages_search_fts(rowid, search_haystack) VALUES (new.rowid, CASE WHEN ${STALE} THEN NULL ELSE new.search_haystack END);
+          UPDATE messages SET search_haystack = NULL WHERE rowid = new.rowid AND ${STALE};
         END;
         INSERT INTO messages_search_fts(messages_search_fts) VALUES ('rebuild');
         INSERT INTO message_search_meta(key, value) VALUES ('messages_search_haystack', '${SEARCH_VERSION}')
@@ -125,8 +135,8 @@ export function searchMessagesInDatabase(database: DatabaseSync, query: string, 
   // SQLite's built-in lower() folds ASCII only; match the query and snippet's Unicode lowercase rules.
   database.function("omb_search_match", { deterministic: true }, (value) =>
     Number(typeof value === "string" && value.toLowerCase().includes(needle)));
-  const select = "SELECT thread_id, id, at, role, kind, text, json_extract(json, '$.tool.name') AS tool_name, json_extract(json, '$.from.name') AS from_name FROM messages";
-  const matches = "omb_search_match(CASE kind WHEN 'text' THEN text WHEN 'activity' THEN json_extract(json, '$.tool.name') END)";
+  const select = `SELECT thread_id, id, at, role, kind, text, ${toolName("json")} AS tool_name, json_extract(json, '$.from.name') AS from_name FROM messages`;
+  const matches = `omb_search_match(CASE kind WHEN 'text' THEN text WHEN 'activity' THEN ${toolName("json")} END)`;
   const order = "ORDER BY at DESC, rowid ASC LIMIT ?";
   const scan = () => database.prepare(`${select} NOT INDEXED WHERE ${SEARCHABLE} AND ${matches} ${order}`).all(limit);
   const wide = () => {
@@ -137,9 +147,9 @@ export function searchMessagesInDatabase(database: DatabaseSync, query: string, 
       try {
         // One statement reads both sets from one snapshot, so a row that another process moves from NULL to indexed
         // between two reads is neither lost nor counted twice.
-        const cols = "thread_id, id, at, role, kind, text, json_extract(json, '$.tool.name') AS tool_name, json_extract(json, '$.from.name') AS from_name, rowid AS rid";
+        const cols = `thread_id, id, at, role, kind, text, ${toolName("json")} AS tool_name, json_extract(json, '$.from.name') AS from_name, rowid AS rid`;
         return database.prepare(
-          `SELECT * FROM (SELECT m.thread_id, m.id, m.at, m.role, m.kind, m.text, json_extract(m.json, '$.tool.name') AS tool_name, ` +
+          `SELECT * FROM (SELECT m.thread_id, m.id, m.at, m.role, m.kind, m.text, ${toolName("m.json")} AS tool_name, ` +
           `json_extract(m.json, '$.from.name') AS from_name, m.rowid AS rid ` +
           `FROM messages_search_fts JOIN messages m ON m.rowid = messages_search_fts.rowid ` +
           `WHERE messages_search_fts MATCH ? AND m.kind IN ('text', 'activity') AND instr(m.search_haystack, ?) > 0 ` +
@@ -154,7 +164,8 @@ export function searchMessagesInDatabase(database: DatabaseSync, query: string, 
     return scan();
   };
   const search = () => {
-    if (threadId) return database.prepare(`${select} WHERE thread_id = ? AND ${matches} ${order}`).all(threadId, limit);
+    // A thread's own search walks its (thread_id, at) index backwards, as the base did, so equal times come newest row first.
+    if (threadId) return database.prepare(`${select} WHERE thread_id = ? AND ${matches} ORDER BY at DESC, rowid DESC LIMIT ?`).all(threadId, limit);
     if (limit <= 0) return scan();
     const cut = `SELECT at FROM messages WHERE ${SEARCHABLE} ORDER BY at DESC, rowid ASC LIMIT 1 OFFSET ?`;
     const recent = database.prepare(`${select} WHERE ${SEARCHABLE} AND at > (${cut}) AND ${matches} ${order}`).all(limit * 8, limit);
